@@ -1,1 +1,6 @@
 .project
+node_modules/
+frontend/dist/
+/reanchor
+/reanchor.exe
+.DS_Store
