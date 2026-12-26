@@ -15,7 +15,7 @@ function beep(volume: number) {
   audio.resume()
   const o = audio.createOscillator(), g = audio.createGain()
   o.frequency.value = 528
-  g.gain.setValueAtTime(0.4 * volume, audio.currentTime)
+  g.gain.setValueAtTime(volume * volume, audio.currentTime)
   g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.8)
   o.connect(g).connect(audio.destination)
   o.start()

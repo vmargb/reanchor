@@ -149,7 +149,7 @@ func (a *App) TestBell(volume float64) {
 		return
 	}
 	go func() {
-		if err := exec.Command("afplay", "-v", fmt.Sprint(volume), "/System/Library/Sounds/Glass.aiff").Run(); err != nil {
+		if err := exec.Command("afplay", "-v", fmt.Sprint(4*volume*volume), "/System/Library/Sounds/Glass.aiff").Run(); err != nil {
 			log.Print(err)
 		}
 	}()
