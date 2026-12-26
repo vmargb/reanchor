@@ -1,0 +1,4 @@
+@import "tailwindcss";
+body{background:#102a33;color:#e8f1ee;font-family:ui-rounded,system-ui,sans-serif}
+button{border-radius:999px;padding:.6rem 1.2rem;border:1px solid #5d8a8c;cursor:pointer}
+button[aria-pressed=true]{background:#99f6e4;color:#042f2e}

@@ -1,0 +1,4 @@
+{"name":"reanchor","private":true,"type":"module",
+"scripts":{"build":"tsc --noEmit && vite build"},
+"dependencies":{"@wailsio/runtime":"3.2.0","react":"^19","react-dom":"^19"},
+"devDependencies":{"@tailwindcss/vite":"^4","tailwindcss":"^4","@types/react":"^19","@types/react-dom":"^19","@vitejs/plugin-react":"^5","typescript":"^5","vite":"^7"}}
