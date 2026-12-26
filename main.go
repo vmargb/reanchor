@@ -1,0 +1,317 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
+	_ "modernc.org/sqlite"
+
+	"reanchor/internal/focus"
+	"reanchor/internal/stats"
+)
+
+//go:embed all:frontend/dist
+var assets embed.FS
+
+type Settings struct {
+	Start    float64 `json:"start"`
+	Min      float64 `json:"min"`
+	Max      float64 `json:"max"`
+	Minutes  int     `json:"minutes"`
+	Volume   float64 `json:"volume"` // 0 is silent
+	OnTop    bool    `json:"onTop"`
+	Category int64   `json:"category"` // 0 is uncategorised
+}
+
+type Row struct {
+	Task   string  `json:"task"`
+	Active float64 `json:"active"`
+	Drifts int     `json:"drifts"`
+	Final  float64 `json:"final"`
+}
+
+type Category struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+type View struct {
+	Categories []Category `json:"categories"`
+	focus.Snapshot
+	Settings      Settings `json:"settings"`
+	History       []Row    `json:"history"`
+	ShortcutError string   `json:"shortcutError"`
+}
+
+type App struct {
+	mu            sync.Mutex
+	engine        *focus.Engine
+	db            *sql.DB
+	win           *application.WebviewWindow
+	set           Settings
+	shortcutError string
+}
+
+func (a *App) config() focus.Config {
+	c := focus.Default
+	c.Start, c.Min, c.Max = a.set.Start, a.set.Min, a.set.Max
+	return c
+}
+
+func (a *App) store() {
+	b, _ := json.Marshal(a.set)
+	if _, err := a.db.Exec(`INSERT OR REPLACE INTO settings VALUES(1,?)`, string(b)); err != nil {
+		log.Print(err)
+	}
+}
+
+func (a *App) State() View {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	v := View{Snapshot: a.engine.Snapshot(), Settings: a.set, ShortcutError: a.shortcutError, Categories: []Category{}}
+	if cats, err := a.db.Query(`SELECT id,name FROM categories WHERE archived=0 ORDER BY name`); err != nil {
+		log.Print(err)
+	} else {
+		for cats.Next() {
+			var c Category
+			if cats.Scan(&c.ID, &c.Name) == nil {
+				v.Categories = append(v.Categories, c)
+			}
+		}
+		cats.Close()
+	}
+	rows, err := a.db.Query(`SELECT task,active,drifts,final FROM focus_sessions ORDER BY id DESC LIMIT 5`)
+	if err != nil {
+		log.Print(err)
+		return v
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r Row
+		if err := rows.Scan(&r.Task, &r.Active, &r.Drifts, &r.Final); err == nil {
+			v.History = append(v.History, r)
+		}
+	}
+	return v
+}
+
+func (a *App) Start(category int64, task string, minutes int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if minutes < 1 || a.engine.Snapshot().Status != "idle" {
+		return
+	}
+	a.set.Minutes, a.set.Category = minutes, category
+	a.store()
+	a.engine.Start(task, minutes)
+}
+
+func (a *App) Save(s Settings) error {
+	if s.Min < 10 || s.Start < s.Min || s.Max < s.Start || s.Minutes < 1 {
+		return errors.New("use 10 ≤ shortest ≤ first bell ≤ longest")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s.Category = a.set.Category
+	a.set = s
+	a.store()
+	a.engine.Configure(a.config())
+	a.win.SetAlwaysOnTop(s.OnTop)
+	return nil
+}
+
+func (a *App) TogglePause()         { a.engine.TogglePause() }
+func (a *App) Drifted()             { a.engine.Drifted() }
+func (a *App) End()                 { a.engine.End() }
+func (a *App) Review(rating string) { a.engine.Review(rating) }
+
+// TestBell plays the bell, macos plays natively so a hidden window can't mute it
+func (a *App) TestBell(volume float64) {
+	if volume <= 0 {
+		return
+	}
+	if runtime.GOOS != "darwin" {
+		application.Get().Event.Emit("beep", volume)
+		return
+	}
+	go func() {
+		if err := exec.Command("afplay", "-v", fmt.Sprint(volume), "/System/Library/Sounds/Glass.aiff").Run(); err != nil {
+			log.Print(err)
+		}
+	}()
+}
+
+// saved runs when a session is reviewed, the next one starts from its final interval
+func (a *App) saved(s focus.Session) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, err := a.db.Exec(`INSERT INTO focus_sessions(task,started,ended,active,initial,final,bells,drifts,rating,category) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		s.Task, s.Started.Unix(), s.Ended.Unix(), s.Active, s.Initial, s.Final, s.Bells, s.Drifts, s.Rating, a.set.Category); err != nil {
+		log.Print(err)
+	}
+	a.set.Start = s.Final
+	a.store()
+}
+
+func openDB() (*sql.DB, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	dir = filepath.Join(dir, "ReAnchor")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "reanchor.db"))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY, json TEXT);
+		CREATE TABLE IF NOT EXISTS focus_sessions(id INTEGER PRIMARY KEY, task TEXT, started INTEGER, ended INTEGER,
+		active REAL, initial REAL, final REAL, bells INTEGER, drifts INTEGER, rating TEXT)`)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY, name TEXT NOT NULL, archived INTEGER DEFAULT 0)`); err != nil {
+		return nil, err
+	}
+	var has int
+	if err = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('focus_sessions') WHERE name='category'`).Scan(&has); err == nil && has == 0 {
+		_, err = db.Exec(`ALTER TABLE focus_sessions ADD COLUMN category INTEGER DEFAULT 0`)
+	}
+	return db, err
+}
+
+func (a *App) AddCategory(name string) (int64, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return 0, errors.New("enter a name")
+	}
+	r, err := a.db.Exec(`INSERT INTO categories(name) VALUES(?)`, name)
+	if err != nil {
+		return 0, err
+	}
+	return r.LastInsertId()
+}
+
+func (a *App) RenameCategory(id int64, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("enter a name")
+	}
+	var taken int
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM categories WHERE name=? AND id<>?`, name, id).Scan(&taken); err != nil {
+		return err
+	}
+	if taken > 0 {
+		return errors.New("that name is already used, possibly by a removed category")
+	}
+	_, err := a.db.Exec(`UPDATE categories SET name=? WHERE id=?`, name, id)
+	return err
+}
+
+// hides it from the picker, but its hours stay on the dashboard
+func (a *App) RemoveCategory(id int64) error {
+	_, err := a.db.Exec(`UPDATE categories SET archived=1 WHERE id=?`, id)
+	return err
+}
+
+func (a *App) Stats(filter string) (stats.Dashboard, error) {
+	rows, err := a.db.Query(`SELECT s.started, s.active, COALESCE(c.name,'Uncategorised')
+		FROM focus_sessions s LEFT JOIN categories c ON c.id=s.category ORDER BY s.id`)
+	if err != nil {
+		return stats.Dashboard{}, err
+	}
+	defer rows.Close()
+	var entries []stats.Entry
+	for rows.Next() {
+		var at int64
+		var e stats.Entry
+		if err := rows.Scan(&at, &e.Seconds, &e.Category); err != nil {
+			return stats.Dashboard{}, err
+		}
+		e.At = time.Unix(at, 0)
+		entries = append(entries, e)
+	}
+	return stats.Build(entries, filter, time.Now()), rows.Err()
+}
+
+func main() {
+	db, err := openDB()
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	a := &App{db: db, set: Settings{Start: 60, Min: 30, Max: 300, Minutes: 30, Volume: 0.5}}
+	var raw string
+	if db.QueryRow(`SELECT json FROM settings WHERE id=1`).Scan(&raw) == nil {
+		if err := json.Unmarshal([]byte(raw), &a.set); err != nil {
+			log.Print(err)
+		}
+	}
+	a.engine = focus.New(a.config())
+	a.engine.OnDone = a.saved
+
+	app := application.New(application.Options{
+		Name:     "ReAnchor",
+		Services: []application.Service{application.NewService(a)},
+		Assets:   application.AssetOptions{Handler: application.AssetFileServerFS(assets)},
+		// quitting mid-session still saves it
+		OnShutdown: func() { a.engine.End(); a.engine.Review("skipped") },
+	})
+	a.win = app.Window.NewWithOptions(application.WebviewWindowOptions{Title: "ReAnchor", Width: 420, Height: 680, URL: "/", AlwaysOnTop: a.set.OnTop})
+	a.win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
+		a.win.Hide()
+		e.Cancel()
+	})
+
+	open := func() { a.win.Show(); a.win.Focus() }
+	menu := app.NewMenu()
+	item := func(label string, f func()) { menu.Add(label).OnClick(func(*application.Context) { f() }) }
+	item("Open ReAnchor", open)
+	item("Start session", func() { set := a.State().Settings; a.Start(set.Category, "", set.Minutes) })
+	item("Pause / resume", a.TogglePause)
+	item("My mind drifted", a.Drifted)
+	item("Quit", app.Quit)
+	tray := app.SystemTray.New()
+	tray.SetLabel("⚓")
+	tray.SetMenu(menu)
+
+	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
+		if err := app.GlobalShortcut.Register("Ctrl+Shift+Space", a.Drifted); err != nil {
+			a.mu.Lock()
+			a.shortcutError = err.Error()
+			a.mu.Unlock()
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go a.engine.Run(ctx, func(bell bool) {
+		v := a.State()
+		app.Event.Emit("state", v)
+		if bell {
+			a.TestBell(v.Settings.Volume)
+		}
+	})
+
+	if err := app.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
