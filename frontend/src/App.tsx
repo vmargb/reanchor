@@ -1,3 +1,4 @@
+import { Timeline, type TimelineEntry } from './Timeline'
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Call, Events } from '@wailsio/runtime'
@@ -23,22 +24,6 @@ function beep(volume: number) {
   o.stop(audio.currentTime + 0.8)
 }
 
-type Entry = { kind: string; at: number; since: number; interval: number }
-const labels: Record<string, string> = {
-  start: 'Session started',
-  bell: 'Bell',
-  drift: 'You noticed a drift',
-  caught: 'Bell caught a drift',
-  paused: 'Paused',
-  resumed: 'Resumed',
-  ended: 'Ended early',
-  completed: 'Time completed',
-  reviewed: 'Review submitted',
-  focused: 'Review: mostly on the work',
-  mixed: 'Review: half and half',
-  distracted: 'Review: mostly drifted',
-  skipped: 'Review skipped',
-}
 
 const clock = (s: number) => `${Math.floor(Math.ceil(s) / 60)}:${String(Math.ceil(s) % 60).padStart(2, '0')}`
 
@@ -55,7 +40,7 @@ function App() {
   const [next, setNext] = useState('')
   const [chunks, setChunks] = useState<{ name: string; active: number; done: boolean }[]>([])
   const [error, setError] = useState('')
-  const [timeline, setTimeline] = useState<{ id: number; events: Entry[] }>()
+  const [timeline, setTimeline] = useState<{ id: number; events: TimelineEntry[] }>()
   const [detailReview, setDetailReview] = useState(false)
   const [focusScore, setFocusScore] = useState(3)
   const [cadence, setCadence] = useState('about_right')
@@ -76,7 +61,7 @@ function App() {
   const refresh = () => call('State').then(setV)
   const addCategory = () => call('AddCategory', name).then(id => { setPicked(id as number); setName(''); refresh() }, () => {})
   const saveName = () => rename && call('RenameCategory', rename.id, rename.name).then(() => { setRename(undefined); setRenameError(''); refresh() }, e => setRenameError(String(e)))
-  const showTimeline = (id: number) => (call('Chunks', id).then(c => setChunks(c as typeof chunks)), timeline?.id === id ? setTimeline(undefined) : call('Timeline', id).then(events => setTimeline({ id, events: events as Entry[] })))
+  const showTimeline = (id: number) => (call('Chunks', id).then(c => setChunks(c as typeof chunks)), timeline?.id === id ? setTimeline(undefined) : call('Timeline', id).then(events => setTimeline({ id, events: events as TimelineEntry[] })))
   const interval = idle ? v.categories.find(c => c.id === category)?.start || v.settings.start : v.interval
   const field = 'w-24 border-b border-teal-600 bg-transparent text-center'
   const save = () => call('Save', draft).then(() => { setDraft(undefined); setMinutes(undefined); call('State').then(setV) }, e => setError(String(e)))
@@ -91,9 +76,7 @@ function App() {
     call('Review', payload).then(() => setDetailReview(false))
   }
 
-  const eventLabel = (e: Entry) =>
-    e.kind === 'drift' && e.since <= 15 ? 'Drift shortly after bell' : (labels[e.kind] ?? e.kind)
-
+  
   return (
     <main className="mx-auto flex max-w-sm flex-col items-center gap-5 p-8 text-center">
       <h1 className="text-xl">ReAnchor</h1>
@@ -185,12 +168,7 @@ function App() {
         {v.history.map(h => <li key={h.id}>
           <button className="text-left" aria-expanded={timeline?.id === h.id} onClick={() => showTimeline(h.id)}>{h.category}{h.task && `, ${h.task}`}: {Math.round(h.active / 60)} min, {h.drifts} drifts, ended at {Math.round(h.final)}s</button>
           {timeline?.id === h.id && chunks.map((c, i) => <p key={i}>{c.done ? '✓' : '…'} {c.name}: {clock(c.active)}</p>)}
-          {timeline?.id === h.id && (timeline.events.length === 0 ? <p>No events were recorded for this session.</p> : <ol className="my-2 border-l border-teal-700 pl-3">
-            {timeline.events.map((e, i, all) => <li key={i} className="mb-1">
-              <span className="tabular-nums">{clock(e.at)}</span> {eventLabel(e)}
-              <div className="opacity-70">{i === 0 ? `Initial interval: ${e.interval}s` : `${Math.round(e.since)}s since checkpoint. ${e.interval === all[i - 1].interval ? `Interval stays ${e.interval}s` : `Interval ${all[i - 1].interval}s → ${e.interval}s`}`}</div>
-            </li>)}
-          </ol>)}
+          {timeline?.id === h.id && <Timeline events={timeline.events} />}
         </li>)}
       </ul>}
       </>}

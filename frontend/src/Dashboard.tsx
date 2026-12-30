@@ -1,3 +1,4 @@
+import { Timeline, type TimelineEntry } from './Timeline'
 import { useEffect, useState } from 'react'
 import { Call } from '@wailsio/runtime'
 
@@ -8,7 +9,6 @@ type SessionRow = {
   id: number; category: string; task: string; active: number; drifts: number; final: number
   rating: string; focus: number; cadence: string; accomplished: string; started: number
 }
-type TimelineEntry = { kind: string; at: number; since: number; interval: number }
 
 const hours = (s: number) => s < 3600 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`
 
@@ -76,17 +76,7 @@ export default function Dashboard() {
               </div>
             </button>
             {openTimeline?.id === s.id && (
-              <ol className="mt-2 border-l border-teal-700 pl-3 text-xs">
-                {openTimeline.events.map((e, i, all) => (
-                  <li key={i} className="mb-1">
-                    <span className="tabular-nums">{Math.floor(e.at / 60)}:{String(Math.floor(e.at % 60)).padStart(2, '0')}</span>{' '}
-                    {e.kind === 'caught' ? 'Bell caught a drift' : e.kind}
-                    <div className="opacity-70">
-                      {i === 0 ? `Initial: ${e.interval}s` : `${Math.round(e.since)}s since checkpoint · ${all[i - 1].interval !== e.interval ? `${all[i - 1].interval}s → ${e.interval}s` : `${e.interval}s`}`}
-                    </div>
-                  </li>
-                ))}
-              </ol>
+              <Timeline events={openTimeline.events} />
             )}
           </div>
         ))}
