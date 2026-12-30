@@ -5,7 +5,7 @@ import './style.css'
 import Dashboard from './Dashboard'
 
 type Settings = { start: number; min: number; max: number; minutes: number; volume: number; onTop: boolean; category: number }
-type View = { categories: { id: number; name: string; start: number }[]; status: string; task: string; interval: number; remaining: number; bells: number; drifts: number; settings: Settings; history: { id: number; category: string; task: string; active: number; drifts: number; final: number }[] | null; shortcutError: string }
+type View = { categories: { id: number; name: string; start: number }[]; status: string; task: string; interval: number; remaining: number; bells: number; drifts: number; chunk: string; queue: string[] | null; settings: Settings; history: { id: number; category: string; task: string; active: number; drifts: number; final: number }[] | null; shortcutError: string }
 type ReviewInput = { rating: string; focus: number; cadence: string; accomplished: string }
 
 const call = (method: string, ...args: unknown[]) => Call.ByName(`main.App.${method}`, ...args)
@@ -27,7 +27,8 @@ type Entry = { kind: string; at: number; since: number; interval: number }
 const labels: Record<string, string> = {
   start: 'Session started',
   bell: 'Bell',
-  drift: 'Drift reported',
+  drift: 'You noticed a drift',
+  caught: 'Bell caught a drift',
   paused: 'Paused',
   resumed: 'Resumed',
   ended: 'Ended early',
@@ -51,6 +52,8 @@ function App() {
   const [renameError, setRenameError] = useState('')
   const [minutes, setMinutes] = useState<number>()
   const [draft, setDraft] = useState<Settings>()
+  const [next, setNext] = useState('')
+  const [chunks, setChunks] = useState<{ name: string; active: number; done: boolean }[]>([])
   const [error, setError] = useState('')
   const [timeline, setTimeline] = useState<{ id: number; events: Entry[] }>()
   const [detailReview, setDetailReview] = useState(false)
@@ -73,7 +76,7 @@ function App() {
   const refresh = () => call('State').then(setV)
   const addCategory = () => call('AddCategory', name).then(id => { setPicked(id as number); setName(''); refresh() }, () => {})
   const saveName = () => rename && call('RenameCategory', rename.id, rename.name).then(() => { setRename(undefined); setRenameError(''); refresh() }, e => setRenameError(String(e)))
-  const showTimeline = (id: number) => timeline?.id === id ? setTimeline(undefined) : call('Timeline', id).then(events => setTimeline({ id, events: events as Entry[] }))
+  const showTimeline = (id: number) => (call('Chunks', id).then(c => setChunks(c as typeof chunks)), timeline?.id === id ? setTimeline(undefined) : call('Timeline', id).then(events => setTimeline({ id, events: events as Entry[] })))
   const interval = idle ? v.categories.find(c => c.id === category)?.start || v.settings.start : v.interval
   const field = 'w-24 border-b border-teal-600 bg-transparent text-center'
   const save = () => call('Save', draft).then(() => { setDraft(undefined); setMinutes(undefined); call('State').then(setV) }, e => setError(String(e)))
@@ -118,10 +121,10 @@ function App() {
         </form>
       </>}
       {idle && <>
-        <input className="w-full border-b border-teal-600 bg-transparent p-2 text-center" placeholder="What are you working on? (optional)" value={task} onChange={e => setTask(e.target.value)} />
+        <textarea rows={3} aria-label="Tasks" className="w-full border-b border-teal-600 bg-transparent p-2 text-center" placeholder="Small next steps, one per line (optional)" value={task} onChange={e => setTask(e.target.value)} />
         <label>Session length <input type="number" min="1" className={field} value={length} onChange={e => setMinutes(Number(e.target.value))} /> minutes</label>
       </>}
-      {!idle && !review && <p>{v.task || 'Focus session'}{v.status === 'paused' && ', paused'}</p>}
+      {!idle && !review && <p>{v.chunk || 'Focus session'}{v.status === 'paused' && ', paused'}</p>}
       {!review && <div className="flex size-52 shrink-0 items-center justify-center rounded-full border-4 border-teal-700 text-5xl tabular-nums">{clock(idle ? length * 60 : v.remaining)}</div>}
       {review ? <div className="flex w-full flex-col gap-2 text-left text-sm">
         <p className="text-center">Session over. When you heard the bell, where was your mind usually?</p>
@@ -159,6 +162,11 @@ function App() {
       </div> : idle ? <button className="bg-teal-200 text-teal-950" onClick={start}>Start session</button> : <>
         <p className="text-sm">When you hear the bell, come back to your work. No need to open this.</p>
         <button className="w-full bg-teal-200 text-teal-950" onClick={() => call('Drifted')}>My mind drifted</button>
+        {v.chunk && <button onClick={() => call('NextChunk')}>Done, next (Ctrl+Shift+Enter)</button>}
+        {v.queue && v.queue.length > 0 && <p className="text-sm opacity-70">Up next: {v.queue.join(', ')}</p>}
+        <form onSubmit={e => { e.preventDefault(); call('AddChunk', next); setNext('') }}>
+          <input aria-label="Add a task" className="border-b border-teal-600 bg-transparent text-center" placeholder="Add a task, press Enter" value={next} onChange={e => setNext(e.target.value)} />
+        </form>
         <div className="flex gap-2">
           <button onClick={() => call('TogglePause')}>{v.status === 'paused' ? 'Resume' : 'Pause'}</button>
           <button onClick={() => call('End')}>End session</button>
@@ -176,6 +184,7 @@ function App() {
       {idle && v.history && <ul className="w-full text-left text-sm opacity-80">
         {v.history.map(h => <li key={h.id}>
           <button className="text-left" aria-expanded={timeline?.id === h.id} onClick={() => showTimeline(h.id)}>{h.category}{h.task && `, ${h.task}`}: {Math.round(h.active / 60)} min, {h.drifts} drifts, ended at {Math.round(h.final)}s</button>
+          {timeline?.id === h.id && chunks.map((c, i) => <p key={i}>{c.done ? '✓' : '…'} {c.name}: {clock(c.active)}</p>)}
           {timeline?.id === h.id && (timeline.events.length === 0 ? <p>No events were recorded for this session.</p> : <ol className="my-2 border-l border-teal-700 pl-3">
             {timeline.events.map((e, i, all) => <li key={i} className="mb-1">
               <span className="tabular-nums">{clock(e.at)}</span> {eventLabel(e)}

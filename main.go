@@ -165,9 +165,11 @@ func (a *App) Save(s Settings) error {
 	return nil
 }
 
-func (a *App) TogglePause()              { a.engine.TogglePause() }
-func (a *App) Drifted()                  { a.engine.Drifted() }
-func (a *App) End()                      { a.engine.End() }
+func (a *App) TogglePause()               { a.engine.TogglePause() }
+func (a *App) Drifted()                   { a.engine.Drifted() }
+func (a *App) End()                       { a.engine.End() }
+func (a *App) NextChunk()                 { a.engine.NextChunk() }
+func (a *App) AddChunk(name string)       { a.engine.AddChunk(name) }
 func (a *App) Review(r focus.ReviewInput) { a.engine.Review(r) }
 
 func (a *App) ResetCategoryInterval(id int64) error {
@@ -210,6 +212,11 @@ func (a *App) saved(s focus.Session) {
 	} else if id, err := res.LastInsertId(); err != nil {
 		log.Print(err)
 	} else {
+		for _, c := range s.Chunks {
+			if _, err := a.db.Exec(`INSERT INTO chunks(session,name,active,done) VALUES(?,?,?,?)`, id, c.Name, c.Active, c.Done); err != nil {
+				log.Print(err)
+			}
+		}
 		for _, ev := range s.Events {
 			if _, err := a.db.Exec(`INSERT INTO session_events(session,kind,at,since,"interval") VALUES(?,?,?,?,?)`,
 				id, ev.Kind, ev.At, ev.Since, ev.Interval); err != nil {
@@ -246,7 +253,8 @@ func openDB() (*sql.DB, error) {
 			active REAL, initial REAL, final REAL, bells INTEGER, drifts INTEGER,
 			rating TEXT, focus_score INTEGER, cadence TEXT, accomplished TEXT, category INTEGER DEFAULT 0
 		);
-		CREATE TABLE IF NOT EXISTS session_events(id INTEGER PRIMARY KEY, session INTEGER, kind TEXT, at REAL, since REAL, "interval" REAL)`)
+		CREATE TABLE IF NOT EXISTS session_events(id INTEGER PRIMARY KEY, session INTEGER, kind TEXT, at REAL, since REAL, "interval" REAL);
+		CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, session INTEGER, name TEXT, active REAL, done INTEGER)`)
 	return db, err
 }
 
@@ -282,6 +290,24 @@ func (a *App) RenameCategory(id int64, name string) error {
 func (a *App) RemoveCategory(id int64) error {
 	_, err := a.db.Exec(`UPDATE categories SET archived=1 WHERE id=?`, id)
 	return err
+}
+
+// Chunks returns one saved session's tasks in order.
+func (a *App) Chunks(id int64) ([]focus.Chunk, error) {
+	rows, err := a.db.Query(`SELECT name,active,done FROM chunks WHERE session=? ORDER BY id`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []focus.Chunk{}
+	for rows.Next() {
+		var c focus.Chunk
+		if err := rows.Scan(&c.Name, &c.Active, &c.Done); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 // Timeline returns one saved session's events in order.
@@ -385,6 +411,7 @@ func main() {
 	item("Start session", func() { set := a.State().Settings; a.Start(set.Category, "", set.Minutes) })
 	item("Pause / resume", a.TogglePause)
 	item("My mind drifted", a.Drifted)
+	item("Done, next task", a.NextChunk)
 	item("Quit", app.Quit)
 	tray := app.SystemTray.New()
 	tray.SetLabel("⚓")
@@ -396,13 +423,25 @@ func main() {
 			a.shortcutError = err.Error()
 			a.mu.Unlock()
 		}
+		if err := app.GlobalShortcut.Register("Ctrl+Shift+Enter", a.NextChunk); err != nil {
+			log.Print(err)
+		}
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	label := "⚓"
 	go a.engine.Run(ctx, func(bell bool) {
 		v := a.State()
 		app.Event.Emit("state", v)
+		next := "⚓"
+		if v.Chunk != "" {
+			next += " " + v.Chunk
+		}
+		if next != label {
+			label = next
+			tray.SetLabel(label)
+		}
 		if bell {
 			a.TestBell(v.Settings.Volume)
 		}

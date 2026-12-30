@@ -80,7 +80,7 @@ export default function Dashboard() {
                 {openTimeline.events.map((e, i, all) => (
                   <li key={i} className="mb-1">
                     <span className="tabular-nums">{Math.floor(e.at / 60)}:{String(Math.floor(e.at % 60)).padStart(2, '0')}</span>{' '}
-                    {e.kind === 'drift' && e.since <= 15 ? 'Drift shortly after bell' : e.kind}
+                    {e.kind === 'caught' ? 'Bell caught a drift' : e.kind}
                     <div className="opacity-70">
                       {i === 0 ? `Initial: ${e.interval}s` : `${Math.round(e.since)}s since checkpoint · ${all[i - 1].interval !== e.interval ? `${all[i - 1].interval}s → ${e.interval}s` : `${e.interval}s`}`}
                     </div>

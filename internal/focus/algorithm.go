@@ -26,6 +26,8 @@ func (c Config) Apply(s State, event string, elapsed float64) State {
 	case "distracted":
 		s.Ease = math.Max(c.MinEase, s.Ease-c.EaseDown)
 		s.Interval = c.clamp(s.Interval * c.Shrink)
+	case "caught": // the bell did its job, so shorten gently
+		s.Interval = c.clamp(s.Interval * 0.85)
 	case "early": // ease unchanged, as specified
 		s.Interval = c.clamp(math.Min(elapsed*c.Early, s.Interval*c.Shrink))
 	}
