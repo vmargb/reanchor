@@ -15,8 +15,20 @@ type Snapshot struct {
 	Drifts    int     `json:"drifts"`
 }
 
+// Event is one timeline entry. At is active seconds into the session, Since is
+// seconds since the previous checkpoint, Interval is the one in force afterwards.
+type Event struct {
+	Kind     string  `json:"kind"`
+	At       float64 `json:"at"`
+	Since    float64 `json:"since"`
+	Interval float64 `json:"interval"`
+}
+
 type Session struct {
+	Events                 []Event
 	Task, Rating           string
+	Focus                  int
+	Cadence, Accomplished  string
 	Started, Ended         time.Time
 	Active, Initial, Final float64
 	Bells, Drifts          int
@@ -60,6 +72,11 @@ func (e *Engine) Start(task string, minutes int) {
 	e.target, e.active, e.sinceBell, e.last = time.Duration(minutes)*time.Minute, 0, 0, e.Now()
 	e.ses = Session{Task: task, Started: e.last, Initial: e.s.Interval}
 	e.snap = Snapshot{Status: "running", Task: task}
+	e.record("start", 0)
+}
+
+func (e *Engine) record(kind string, since time.Duration) {
+	e.ses.Events = append(e.ses.Events, Event{kind, e.active.Seconds(), since.Seconds(), e.s.Interval})
 }
 
 // advance counts running time and reports whether a bell is due.
@@ -68,12 +85,15 @@ func (e *Engine) advance() (bell bool) {
 	if e.snap.Status == "running" {
 		d := now.Sub(e.last)
 		e.active, e.sinceBell = e.active+d, e.sinceBell+d
+		e.active = min(e.active, e.target)
 		if e.sinceBell.Seconds() >= e.s.Interval {
+			e.record("bell", e.sinceBell)
 			e.sinceBell, bell = 0, true // at most one after sleep
 			e.snap.Bells++
 		}
 		if e.active >= e.target {
-			e.active, e.snap.Status, bell = e.target, "review", true
+			e.snap.Status, bell = "review", true
+			e.record("completed", e.sinceBell)
 		}
 	}
 	e.last = now
@@ -93,8 +113,10 @@ func (e *Engine) TogglePause() {
 	switch e.snap.Status {
 	case "running":
 		e.snap.Status = "paused"
+		e.record("paused", e.sinceBell)
 	case "paused":
 		e.snap.Status = "running"
+		e.record("resumed", e.sinceBell)
 	}
 }
 
@@ -107,6 +129,7 @@ func (e *Engine) Drifted() {
 		return
 	}
 	e.s = e.cfg.Apply(e.s, "early", e.sinceBell.Seconds())
+	e.record("drift", e.sinceBell)
 	e.sinceBell = 0
 	e.snap.Drifts++
 }
@@ -116,23 +139,32 @@ func (e *Engine) End() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.advance()
-	if e.snap.Status != "idle" {
+	if e.snap.Status == "running" || e.snap.Status == "paused" {
+		e.record("ended", e.sinceBell)
 		e.snap.Status = "review"
 	}
 }
 
 // Review rates the session once and sets the next starting interval.
-// rating: focused, mixed, distracted or skipped.
-func (e *Engine) Review(rating string) {
+func (e *Engine) Review(r ReviewInput) {
 	e.mu.Lock()
 	if e.snap.Status != "review" {
 		e.mu.Unlock()
 		return
 	}
-	e.s = e.cfg.Apply(e.s, rating, 0)
+	e.s = e.cfg.ApplyReview(e.s, r)
 	e.cfg.Start = e.s.Interval
+	kind := r.Rating
+	if kind == "" {
+		kind = "reviewed"
+	}
+	e.record(kind, e.sinceBell)
 	s := e.ses
-	s.Rating, s.Ended, s.Active, s.Final = rating, e.Now(), e.active.Seconds(), e.s.Interval
+	s.Rating = r.Rating
+	s.Focus = r.Focus
+	s.Cadence = r.Cadence
+	s.Accomplished = r.Accomplished
+	s.Ended, s.Active, s.Final = e.Now(), e.active.Seconds(), e.s.Interval
 	s.Bells, s.Drifts = e.snap.Bells, e.snap.Drifts
 	e.snap = Snapshot{Status: "idle"}
 	e.mu.Unlock() // OnDone takes the app lock
