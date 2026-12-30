@@ -38,15 +38,32 @@ type Settings struct {
 }
 
 type Row struct {
-	Task   string  `json:"task"`
-	Active float64 `json:"active"`
-	Drifts int     `json:"drifts"`
-	Final  float64 `json:"final"`
+	ID       int64   `json:"id"`
+	Category string  `json:"category"`
+	Task     string  `json:"task"`
+	Active   float64 `json:"active"`
+	Drifts   int     `json:"drifts"`
+	Final    float64 `json:"final"`
+}
+
+type HistoryRow struct {
+	ID           int64   `json:"id"`
+	Category     string  `json:"category"`
+	Task         string  `json:"task"`
+	Active       float64 `json:"active"`
+	Drifts       int     `json:"drifts"`
+	Final        float64 `json:"final"`
+	Rating       string  `json:"rating"`
+	Focus        int     `json:"focus"`
+	Cadence      string  `json:"cadence"`
+	Accomplished string  `json:"accomplished"`
+	Started      int64   `json:"started"`
 }
 
 type Category struct {
-	ID   int64  `json:"id"`
-	Name string `json:"name"`
+	ID    int64   `json:"id"`
+	Name  string  `json:"name"`
+	Start float64 `json:"start"` // 0 until a session is saved
 }
 
 type View struct {
@@ -71,6 +88,16 @@ func (a *App) config() focus.Config {
 	c.Start, c.Min, c.Max = a.set.Start, a.set.Min, a.set.Max
 	return c
 }
+func (a *App) categoryStart(id int64) float64 {
+	if id <= 0 {
+		return a.set.Start
+	}
+	var v sql.NullFloat64
+	if err := a.db.QueryRow(`SELECT start_interval FROM categories WHERE id=?`, id).Scan(&v); err == nil && v.Valid {
+		return v.Float64
+	}
+	return a.set.Start
+}
 
 func (a *App) store() {
 	b, _ := json.Marshal(a.set)
@@ -83,18 +110,19 @@ func (a *App) State() View {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	v := View{Snapshot: a.engine.Snapshot(), Settings: a.set, ShortcutError: a.shortcutError, Categories: []Category{}}
-	if cats, err := a.db.Query(`SELECT id,name FROM categories WHERE archived=0 ORDER BY name`); err != nil {
+	if cats, err := a.db.Query(`SELECT id,name,COALESCE(start_interval,0) FROM categories WHERE archived=0 ORDER BY name`); err != nil {
 		log.Print(err)
 	} else {
 		for cats.Next() {
 			var c Category
-			if cats.Scan(&c.ID, &c.Name) == nil {
+			if cats.Scan(&c.ID, &c.Name, &c.Start) == nil {
 				v.Categories = append(v.Categories, c)
 			}
 		}
 		cats.Close()
 	}
-	rows, err := a.db.Query(`SELECT task,active,drifts,final FROM focus_sessions ORDER BY id DESC LIMIT 5`)
+	rows, err := a.db.Query(`SELECT s.id, COALESCE(c.name,'Uncategorised'), s.task, s.active, s.drifts, s.final
+		FROM focus_sessions s LEFT JOIN categories c ON c.id=s.category ORDER BY s.id DESC LIMIT 5`)
 	if err != nil {
 		log.Print(err)
 		return v
@@ -102,7 +130,7 @@ func (a *App) State() View {
 	defer rows.Close()
 	for rows.Next() {
 		var r Row
-		if err := rows.Scan(&r.Task, &r.Active, &r.Drifts, &r.Final); err == nil {
+		if err := rows.Scan(&r.ID, &r.Category, &r.Task, &r.Active, &r.Drifts, &r.Final); err == nil {
 			v.History = append(v.History, r)
 		}
 	}
@@ -117,6 +145,9 @@ func (a *App) Start(category int64, task string, minutes int) {
 	}
 	a.set.Minutes, a.set.Category = minutes, category
 	a.store()
+	c := a.config()
+	c.Start = a.categoryStart(category)
+	a.engine.Configure(c)
 	a.engine.Start(task, minutes)
 }
 
@@ -134,10 +165,23 @@ func (a *App) Save(s Settings) error {
 	return nil
 }
 
-func (a *App) TogglePause()         { a.engine.TogglePause() }
-func (a *App) Drifted()             { a.engine.Drifted() }
-func (a *App) End()                 { a.engine.End() }
-func (a *App) Review(rating string) { a.engine.Review(rating) }
+func (a *App) TogglePause()              { a.engine.TogglePause() }
+func (a *App) Drifted()                  { a.engine.Drifted() }
+func (a *App) End()                      { a.engine.End() }
+func (a *App) Review(r focus.ReviewInput) { a.engine.Review(r) }
+
+func (a *App) ResetCategoryInterval(id int64) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if id <= 0 {
+		a.set.Start = 60
+		a.store()
+		a.engine.Configure(a.config())
+		return nil
+	}
+	_, err := a.db.Exec(`UPDATE categories SET start_interval=NULL WHERE id=?`, id)
+	return err
+}
 
 // TestBell plays the bell, macos plays natively so a hidden window can't mute it
 func (a *App) TestBell(volume float64) {
@@ -159,12 +203,26 @@ func (a *App) TestBell(volume float64) {
 func (a *App) saved(s focus.Session) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if _, err := a.db.Exec(`INSERT INTO focus_sessions(task,started,ended,active,initial,final,bells,drifts,rating,category) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		s.Task, s.Started.Unix(), s.Ended.Unix(), s.Active, s.Initial, s.Final, s.Bells, s.Drifts, s.Rating, a.set.Category); err != nil {
+	res, err := a.db.Exec(`INSERT INTO focus_sessions(task,started,ended,active,initial,final,bells,drifts,rating,focus_score,cadence,accomplished,category) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		s.Task, s.Started.Unix(), s.Ended.Unix(), s.Active, s.Initial, s.Final, s.Bells, s.Drifts, s.Rating, s.Focus, s.Cadence, s.Accomplished, a.set.Category)
+	if err != nil {
 		log.Print(err)
+	} else if id, err := res.LastInsertId(); err != nil {
+		log.Print(err)
+	} else {
+		for _, ev := range s.Events {
+			if _, err := a.db.Exec(`INSERT INTO session_events(session,kind,at,since,"interval") VALUES(?,?,?,?,?)`,
+				id, ev.Kind, ev.At, ev.Since, ev.Interval); err != nil {
+				log.Print(err)
+			}
+		}
 	}
-	a.set.Start = s.Final
-	a.store()
+	if a.set.Category > 0 {
+		_, _ = a.db.Exec(`UPDATE categories SET start_interval=? WHERE id=?`, s.Final, a.set.Category)
+	} else {
+		a.set.Start = s.Final
+		a.store()
+	}
 }
 
 func openDB() (*sql.DB, error) {
@@ -182,18 +240,13 @@ func openDB() (*sql.DB, error) {
 	}
 	db.SetMaxOpenConns(1)
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY, json TEXT);
-		CREATE TABLE IF NOT EXISTS focus_sessions(id INTEGER PRIMARY KEY, task TEXT, started INTEGER, ended INTEGER,
-		active REAL, initial REAL, final REAL, bells INTEGER, drifts INTEGER, rating TEXT)`)
-	if err != nil {
-		return nil, err
-	}
-	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY, name TEXT NOT NULL, archived INTEGER DEFAULT 0)`); err != nil {
-		return nil, err
-	}
-	var has int
-	if err = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('focus_sessions') WHERE name='category'`).Scan(&has); err == nil && has == 0 {
-		_, err = db.Exec(`ALTER TABLE focus_sessions ADD COLUMN category INTEGER DEFAULT 0`)
-	}
+		CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY, name TEXT NOT NULL, archived INTEGER DEFAULT 0, start_interval REAL);
+		CREATE TABLE IF NOT EXISTS focus_sessions(
+			id INTEGER PRIMARY KEY, task TEXT, started INTEGER, ended INTEGER,
+			active REAL, initial REAL, final REAL, bells INTEGER, drifts INTEGER,
+			rating TEXT, focus_score INTEGER, cadence TEXT, accomplished TEXT, category INTEGER DEFAULT 0
+		);
+		CREATE TABLE IF NOT EXISTS session_events(id INTEGER PRIMARY KEY, session INTEGER, kind TEXT, at REAL, since REAL, "interval" REAL)`)
 	return db, err
 }
 
@@ -229,6 +282,50 @@ func (a *App) RenameCategory(id int64, name string) error {
 func (a *App) RemoveCategory(id int64) error {
 	_, err := a.db.Exec(`UPDATE categories SET archived=1 WHERE id=?`, id)
 	return err
+}
+
+// Timeline returns one saved session's events in order.
+func (a *App) Timeline(id int64) ([]focus.Event, error) {
+	rows, err := a.db.Query(`SELECT kind,at,since,"interval" FROM session_events WHERE session=? ORDER BY id`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := []focus.Event{}
+	for rows.Next() {
+		var e focus.Event
+		if err := rows.Scan(&e.Kind, &e.At, &e.Since, &e.Interval); err != nil {
+			return nil, err
+		}
+		events = append(events, e)
+	}
+	return events, rows.Err()
+}
+
+func (a *App) Sessions(filter string) ([]HistoryRow, error) {
+	q := `SELECT s.id, COALESCE(c.name,'Uncategorised'), s.task, s.active, s.drifts, s.final,
+		COALESCE(s.rating,''), COALESCE(s.focus_score,0), COALESCE(s.cadence,''), COALESCE(s.accomplished,''), s.started
+		FROM focus_sessions s LEFT JOIN categories c ON c.id=s.category`
+	var args []any
+	if filter != "" {
+		q += ` WHERE COALESCE(c.name,'Uncategorised')=?`
+		args = append(args, filter)
+	}
+	q += ` ORDER BY s.id DESC`
+	rows, err := a.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []HistoryRow{}
+	for rows.Next() {
+		var r HistoryRow
+		if err := rows.Scan(&r.ID, &r.Category, &r.Task, &r.Active, &r.Drifts, &r.Final, &r.Rating, &r.Focus, &r.Cadence, &r.Accomplished, &r.Started); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 func (a *App) Stats(filter string) (stats.Dashboard, error) {
@@ -273,7 +370,7 @@ func main() {
 		Services: []application.Service{application.NewService(a)},
 		Assets:   application.AssetOptions{Handler: application.AssetFileServerFS(assets)},
 		// quitting mid-session still saves it
-		OnShutdown: func() { a.engine.End(); a.engine.Review("skipped") },
+		OnShutdown: func() { a.engine.End(); a.engine.Review(focus.ReviewInput{Rating: "skipped"}) },
 	})
 	a.win = app.Window.NewWithOptions(application.WebviewWindowOptions{Title: "ReAnchor", Width: 420, Height: 680, URL: "/", AlwaysOnTop: a.set.OnTop})
 	a.win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
