@@ -5,7 +5,7 @@ import { Call, Events } from '@wailsio/runtime'
 import './style.css'
 import Dashboard from './Dashboard'
 
-type Settings = { start: number; min: number; max: number; minutes: number; volume: number; onTop: boolean; category: number }
+type Settings = { start: number; learned: number; min: number; max: number; minutes: number; volume: number; onTop: boolean; category: number }
 type View = { categories: { id: number; name: string; start: number }[]; status: string; task: string; interval: number; remaining: number; bells: number; drifts: number; chunk: string; queue: string[] | null; settings: Settings; history: { id: number; category: string; task: string; active: number; drifts: number; final: number }[] | null; shortcutError: string }
 type ReviewInput = { rating: string; focus: number; cadence: string; accomplished: string }
 
@@ -58,11 +58,12 @@ function App() {
   const length = minutes ?? v.settings.minutes
   const start = () => { audio ??= new AudioContext(); audio.resume(); call('Start', category, task, length) }
   const category = v.categories.some(c => c.id === (picked ?? v.settings.category)) ? (picked ?? v.settings.category) : 0
+  const uncategorised = v.settings.learned || v.settings.start
   const refresh = () => call('State').then(setV)
   const addCategory = () => call('AddCategory', name).then(id => { setPicked(id as number); setName(''); refresh() }, () => {})
   const saveName = () => rename && call('RenameCategory', rename.id, rename.name).then(() => { setRename(undefined); setRenameError(''); refresh() }, e => setRenameError(String(e)))
   const showTimeline = (id: number) => (call('Chunks', id).then(c => setChunks(c as typeof chunks)), timeline?.id === id ? setTimeline(undefined) : call('Timeline', id).then(events => setTimeline({ id, events: events as TimelineEntry[] })))
-  const interval = idle ? v.categories.find(c => c.id === category)?.start || v.settings.start : v.interval
+  const interval = idle ? v.categories.find(c => c.id === category)?.start || (category ? v.settings.start : uncategorised) : v.interval
   const field = 'w-24 border-b border-teal-600 bg-transparent text-center'
   const save = () => call('Save', draft).then(() => { setDraft(undefined); setMinutes(undefined); call('State').then(setV) }, e => setError(String(e)))
   const preview = () => { audio ??= new AudioContext(); if (draft) call('TestBell', Number((document.querySelector('input[type=range]') as HTMLInputElement).value)) }
@@ -85,7 +86,7 @@ function App() {
       {idle && <>
         <div className="flex flex-wrap justify-center gap-2">
           <select aria-label="Category" className="bg-teal-950 p-2" value={category} onChange={e => setPicked(Number(e.target.value))}>
-            <option value={0}>Uncategorised ({Math.round(v.settings.start)}s)</option>
+            <option value={0}>Uncategorised ({Math.round(uncategorised)}s)</option>
             {v.categories.map(c => <option key={c.id} value={c.id}>{c.name}{c.start ? ` (${Math.round(c.start)}s)` : ''}</option>)}
           </select>
           {category > 0 && <button className="text-sm" onClick={() => { setRenameError(''); setRename({ id: category, name: v.categories.find(c => c.id === category)!.name }) }}>Rename</button>}

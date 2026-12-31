@@ -46,7 +46,8 @@ type Session struct {
 	Bells, Drifts          int
 }
 
-// Engine owns all timing.
+// Engine owns all the timing. It keeps nothing between sessions
+// the starting interval to Start and stores the Final one that Review returns
 type Engine struct {
 	mu                        sync.Mutex
 	cfg                       Config
@@ -60,31 +61,23 @@ type Engine struct {
 	gap                       float64        // seconds until the next bell
 	chunkStart                time.Duration
 	afterBell, quiet          bool // last checkpoint was a bell; no drift since
-	OnDone                    func(Session)
 }
 
-func New(c Config) *Engine {
-	return &Engine{cfg: c, s: State{c.Start, c.Ease}, snap: Snapshot{Status: "idle"},
+func New() *Engine {
+	return &Engine{snap: Snapshot{Status: "idle"},
 		// Round(0) drops the monotonic clock so time asleep counts.
-		Now: func() time.Time { return time.Now().Round(0) }, OnDone: func(Session) {}, Rand: rand.Float64}
+		Now: func() time.Time { return time.Now().Round(0) }, Rand: rand.Float64}
 }
 
-// Configure applies new limits. It is ignored during a session.
-func (e *Engine) Configure(c Config) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.snap.Status == "idle" {
-		e.cfg, e.s = c, State{c.Start, c.Ease}
-	}
-}
-
-func (e *Engine) Start(task string, minutes int) {
+// Start begins a session with its own limits and starting interval. It is
+// ignored during a session
+func (e *Engine) Start(c Config, task string, minutes int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.snap.Status != "idle" || minutes < 1 {
 		return
 	}
-	e.s = State{e.cfg.Start, e.cfg.Ease}
+	e.cfg, e.s = c, State{c.Start, c.Ease}
 	e.target, e.active, e.sinceBell, e.last = time.Duration(minutes)*time.Minute, 0, 0, e.Now()
 	var names []string
 	for _, n := range strings.Split(task, "\n") {
@@ -225,22 +218,22 @@ func (e *Engine) End() {
 	}
 }
 
-// Review rates the session once and sets the next starting interval.
-func (e *Engine) Review(r ReviewInput) {
+// Review rates the session once and returns its record. ok is false if there
+// was nothing to review
+func (e *Engine) Review(r ReviewInput) (s Session, ok bool) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.snap.Status != "review" {
-		e.mu.Unlock()
-		return
+		return Session{}, false
 	}
 	e.s = e.cfg.ApplyReview(e.s, r)
-	e.cfg.Start = e.s.Interval
 	kind := r.Rating
 	if kind == "" {
 		kind = "reviewed"
 	}
 	e.record(kind, e.sinceBell)
 	e.closeChunk(false)
-	s := e.ses
+	s = e.ses
 	s.Rating = r.Rating
 	s.Focus = r.Focus
 	s.Cadence = r.Cadence
@@ -248,16 +241,15 @@ func (e *Engine) Review(r ReviewInput) {
 	s.Ended, s.Active, s.Final = e.Now(), e.active.Seconds(), e.s.Interval
 	s.Bells, s.Drifts = e.snap.Bells, e.snap.Drifts
 	e.snap = Snapshot{Status: "idle"}
-	e.mu.Unlock() // OnDone takes the app lock
-	e.OnDone(s)
+	return s, true
 }
 
 func (e *Engine) Snapshot() Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s := e.snap
-	s.Interval = e.s.Interval
 	if s.Status != "idle" {
+		s.Interval = e.s.Interval
 		s.Remaining = (e.target - e.active).Seconds()
 	}
 	return s

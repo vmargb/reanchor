@@ -23,14 +23,12 @@ func TestAlgorithm(t *testing.T) {
 
 func TestSession(t *testing.T) {
 	now := time.Unix(0, 0)
-	e := New(Default)
+	e := New()
 	e.Now = func() time.Time { return now }
 	e.Rand = func() float64 { return 0.5 }
-	var saved []Session
-	e.OnDone = func(s Session) { saved = append(saved, s) }
 	pass := func(sec int) bool { now = now.Add(time.Duration(sec) * time.Second); return e.Tick() }
 
-	e.Start("x", 5)
+	e.Start(Default, "x", 5)
 	if pass(59) || !pass(1) || !pass(60) {
 		t.Fatal("bells should repeat without feedback")
 	}
@@ -42,27 +40,27 @@ func TestSession(t *testing.T) {
 	if !pass(3600) || e.Snapshot().Status != "review" || pass(60) {
 		t.Fatal("should finish once after sleep")
 	}
-	e.Review(ReviewInput{Rating: "focused"})
-	e.Review(ReviewInput{Rating: "focused"})
-	if len(saved) != 1 || saved[0].Final != 78 || saved[0].Active != 300 {
-		t.Fatal(saved)
+	got, ok := e.Review(ReviewInput{Rating: "focused"})
+	if !ok || got.Final != 78 || got.Active != 300 {
+		t.Fatal(ok, got)
 	}
-	e.Start("y", 5)
-	if e.Snapshot().Interval != 78 {
-		t.Fatal("next session should use the learned interval")
+	if _, ok := e.Review(ReviewInput{Rating: "focused"}); ok {
+		t.Fatal("reviewed twice")
+	}
+	e.Start(Default, "y", 5)
+	if e.Snapshot().Interval != Default.Start {
+		t.Fatal("engine should use only the interval it is given")
 	}
 }
 
 func TestChunksAndCatch(t *testing.T) {
 	now := time.Unix(0, 0)
-	e := New(Default)
+	e := New()
 	e.Now = func() time.Time { return now }
 	e.Rand = func() float64 { return 0.5 }
-	var got Session
-	e.OnDone = func(s Session) { got = s }
 	pass := func(sec int) { now = now.Add(time.Duration(sec) * time.Second); e.Tick() }
 
-	e.Start("q3\nq4", 10)
+	e.Start(Default, "q3\nq4", 10)
 	pass(60)
 	pass(5)
 	e.Drifted()
@@ -72,7 +70,7 @@ func TestChunksAndCatch(t *testing.T) {
 	e.NextChunk()
 	pass(20)
 	e.End()
-	e.Review(ReviewInput{Rating: "skipped"})
+	got, _ := e.Review(ReviewInput{Rating: "skipped"})
 	if len(got.Chunks) != 2 || got.Chunks[0] != (Chunk{"q3", 65, true}) || got.Chunks[1] != (Chunk{"q4", 20, false}) {
 		t.Fatal(got.Chunks)
 	}

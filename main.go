@@ -28,7 +28,8 @@ import (
 var assets embed.FS
 
 type Settings struct {
-	Start    float64 `json:"start"`
+	Start    float64 `json:"start"`   // chosen by the user; only Save changes it
+	Learned  float64 `json:"learned"` // uncategorised sessions' interval, 0 if none
 	Min      float64 `json:"min"`
 	Max      float64 `json:"max"`
 	Minutes  int     `json:"minutes"`
@@ -83,20 +84,34 @@ type App struct {
 	shortcutError string
 }
 
-func (a *App) config() focus.Config {
-	c := focus.Default
-	c.Start, c.Min, c.Max = a.set.Start, a.set.Min, a.set.Max
-	return c
-}
-func (a *App) categoryStart(id int64) float64 {
-	if id <= 0 {
+// The App owns every interval that outlives a session
+
+// startInterval is where the next session in a category begins
+func (a *App) startInterval(category int64) float64 {
+	if category <= 0 {
+		if a.set.Learned > 0 {
+			return a.set.Learned
+		}
 		return a.set.Start
 	}
 	var v sql.NullFloat64
-	if err := a.db.QueryRow(`SELECT start_interval FROM categories WHERE id=?`, id).Scan(&v); err == nil && v.Valid {
+	if err := a.db.QueryRow(`SELECT start_interval FROM categories WHERE id=?`, category).Scan(&v); err != nil {
+		log.Print(err)
+	} else if v.Valid {
 		return v.Float64
 	}
 	return a.set.Start
+}
+
+// setLearned stores a category's learned interval; 0 forgets it
+func (a *App) setLearned(category int64, v float64) error {
+	if category <= 0 {
+		a.set.Learned = v
+		a.store()
+		return nil
+	}
+	_, err := a.db.Exec(`UPDATE categories SET start_interval=NULLIF(?,0) WHERE id=?`, v, category)
+	return err
 }
 
 func (a *App) store() {
@@ -145,10 +160,9 @@ func (a *App) Start(category int64, task string, minutes int) {
 	}
 	a.set.Minutes, a.set.Category = minutes, category
 	a.store()
-	c := a.config()
-	c.Start = a.categoryStart(category)
-	a.engine.Configure(c)
-	a.engine.Start(task, minutes)
+	c := focus.Default
+	c.Start, c.Min, c.Max = a.startInterval(category), a.set.Min, a.set.Max
+	a.engine.Start(c, task, minutes)
 }
 
 func (a *App) Save(s Settings) error {
@@ -157,32 +171,38 @@ func (a *App) Save(s Settings) error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	s.Category = a.set.Category
+	s.Category, s.Learned = a.set.Category, a.set.Learned
+	if s.Start != a.set.Start {
+		s.Learned = 0 // a newly chosen interval applies to uncategorised at once
+	}
 	a.set = s
 	a.store()
-	a.engine.Configure(a.config())
 	a.win.SetAlwaysOnTop(s.OnTop)
 	return nil
 }
 
-func (a *App) TogglePause()               { a.engine.TogglePause() }
-func (a *App) Drifted()                   { a.engine.Drifted() }
-func (a *App) End()                       { a.engine.End() }
-func (a *App) NextChunk()                 { a.engine.NextChunk() }
-func (a *App) AddChunk(name string)       { a.engine.AddChunk(name) }
-func (a *App) Review(r focus.ReviewInput) { a.engine.Review(r) }
+func (a *App) TogglePause()         { a.engine.TogglePause() }
+func (a *App) Drifted()             { a.engine.Drifted() }
+func (a *App) End()                 { a.engine.End() }
+func (a *App) NextChunk()           { a.engine.NextChunk() }
+func (a *App) AddChunk(name string) { a.engine.AddChunk(name) }
 
+// Review holds the app lock until the session is saved, so Start can't change
+// the category or read the old interval in between
+func (a *App) Review(r focus.ReviewInput) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if s, ok := a.engine.Review(r); ok {
+		a.saved(s)
+	}
+}
+
+// ResetCategoryInterval forgets what was learned, so the next session starts
+// from Settings.Start. 0 is uncategorised
 func (a *App) ResetCategoryInterval(id int64) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if id <= 0 {
-		a.set.Start = 60
-		a.store()
-		a.engine.Configure(a.config())
-		return nil
-	}
-	_, err := a.db.Exec(`UPDATE categories SET start_interval=NULL WHERE id=?`, id)
-	return err
+	return a.setLearned(id, 0)
 }
 
 // TestBell plays the bell, macos plays natively so a hidden window can't mute it
@@ -201,10 +221,9 @@ func (a *App) TestBell(volume float64) {
 	}()
 }
 
-// saved runs when a session is reviewed, the next one starts from its final interval
+// saved records a reviewed session; the next one starts from its final interval
+// The caller holds a.mu
 func (a *App) saved(s focus.Session) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	res, err := a.db.Exec(`INSERT INTO focus_sessions(task,started,ended,active,initial,final,bells,drifts,rating,focus_score,cadence,accomplished,category) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		s.Task, s.Started.Unix(), s.Ended.Unix(), s.Active, s.Initial, s.Final, s.Bells, s.Drifts, s.Rating, s.Focus, s.Cadence, s.Accomplished, a.set.Category)
 	if err != nil {
@@ -224,11 +243,8 @@ func (a *App) saved(s focus.Session) {
 			}
 		}
 	}
-	if a.set.Category > 0 {
-		_, _ = a.db.Exec(`UPDATE categories SET start_interval=? WHERE id=?`, s.Final, a.set.Category)
-	} else {
-		a.set.Start = s.Final
-		a.store()
+	if err := a.setLearned(a.set.Category, s.Final); err != nil {
+		log.Print(err)
 	}
 }
 
@@ -388,15 +404,14 @@ func main() {
 			log.Print(err)
 		}
 	}
-	a.engine = focus.New(a.config())
-	a.engine.OnDone = a.saved
+	a.engine = focus.New()
 
 	app := application.New(application.Options{
 		Name:     "ReAnchor",
 		Services: []application.Service{application.NewService(a)},
 		Assets:   application.AssetOptions{Handler: application.AssetFileServerFS(assets)},
 		// quitting mid-session still saves it
-		OnShutdown: func() { a.engine.End(); a.engine.Review(focus.ReviewInput{Rating: "skipped"}) },
+		OnShutdown: func() { a.engine.End(); a.Review(focus.ReviewInput{Rating: "skipped"}) },
 	})
 	a.win = app.Window.NewWithOptions(application.WebviewWindowOptions{Title: "ReAnchor", Width: 420, Height: 680, URL: "/", AlwaysOnTop: a.set.OnTop})
 	a.win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
